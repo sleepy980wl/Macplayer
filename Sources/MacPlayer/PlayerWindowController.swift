@@ -112,7 +112,8 @@ final class VideoView: NSView {
             NSLog("MacPlayer: could not create NSOpenGLContext")
             return nil
         }
-        ctx.setView(view)
+        // ObjC's setView: is imported as the `view` property setter.
+        ctx.view = view
         return ctx
     }
 
