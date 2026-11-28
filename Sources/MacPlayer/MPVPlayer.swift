@@ -1,7 +1,6 @@
 import AppKit
 import CMPV
 import Foundation
-import OpenGL
 
 // MARK: - Rendering choice (read this before changing it)
 //
@@ -47,10 +46,10 @@ private func mpvRenderUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
 }
 
 /// mpv_opengl_init_params.get_proc_address: hand mpv the OpenGL entry
-/// points it needs (CGL is the macOS loader for this).
+/// points it needs (CGL is the macOS loader for this; see shim.h).
 private func mpvGLGetProcAddress(_ ctx: UnsafeMutableRawPointer?, _ name: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? {
     guard let name else { return nil }
-    return CGLGetProcAddress(name)
+    return macplayer_gl_get_proc_address(name)
 }
 
 /// Events the UI needs from the engine. All callbacks arrive on the main queue.
@@ -325,13 +324,18 @@ final class MPVPlayer {
                 get_proc_address: mpvGLGetProcAddress,
                 get_proc_address_ctx: nil
             )
-            var params: [mpv_render_param] = [
-                mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(mutating: apiTypePtr)),
-                mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: &glParams),
-                mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-            ]
-            return params.withUnsafeMutableBufferPointer { buf in
-                mpv_render_context_create(&renderCtx, handle, buf.baseAddress)
+            // The param structs only hold pointers to glParams / the
+            // API-type string, so those must stay alive for the whole
+            // create call: build the array inside the withUnsafe scope.
+            return withUnsafeMutablePointer(to: &glParams) { glParamsPtr in
+                var params: [mpv_render_param] = [
+                    mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(mutating: apiTypePtr)),
+                    mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: glParamsPtr),
+                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
+                ]
+                return params.withUnsafeMutableBufferPointer { buf in
+                    mpv_render_context_create(&renderCtx, handle, buf.baseAddress)
+                }
             }
         }
         if result < 0 {
@@ -367,13 +371,20 @@ final class MPVPlayer {
             w: Int32(size.width), h: Int32(size.height),
             internal_format: 0)
         var flip: Int32 = 1
-        var params: [mpv_render_param] = [
-            mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: &fbo),
-            mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: &flip),
-            mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-        ]
-        _ = params.withUnsafeMutableBufferPointer { buf in
-            mpv_render_context_render(renderCtx, buf.baseAddress)
+        // The param structs only hold pointers to fbo / flip, so those
+        // must stay alive for the whole render call: build the array
+        // inside the withUnsafe scopes.
+        _ = withUnsafeMutablePointer(to: &fbo) { fboPtr in
+            withUnsafeMutablePointer(to: &flip) { flipPtr in
+                var params: [mpv_render_param] = [
+                    mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: fboPtr),
+                    mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: flipPtr),
+                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
+                ]
+                return params.withUnsafeMutableBufferPointer { buf in
+                    mpv_render_context_render(renderCtx, buf.baseAddress)
+                }
+            }
         }
         glContext.flushBuffer()
     }

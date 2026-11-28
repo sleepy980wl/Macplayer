@@ -46,22 +46,23 @@ final class VideoView: NSOpenGLView {
     /// re-render the current frame. Set by ensurePlayer().
     var onDraw: (() -> Void)?
 
-    private static func defaultPixelFormat() -> NSOpenGLPixelFormat {
+    // NSOpenGLView's init(frame:) uses this class method for its pixel
+    // format, so overriding it is how a custom format is supplied.
+    // (The PFA constants are imported as Int, hence the explicit
+    // NSOpenGLPixelFormatAttribute conversions.)
+    override class func defaultPixelFormat() -> NSOpenGLPixelFormat {
         let attrs: [NSOpenGLPixelFormatAttribute] = [
-            NSOpenGLPFAAccelerated,
-            NSOpenGLPFAColorSize, 24,
-            NSOpenGLPFAAlphaSize, 8,
-            NSOpenGLPFADoubleBuffer,
-            0,
+            NSOpenGLPixelFormatAttribute(NSOpenGLPFAAccelerated),
+            NSOpenGLPixelFormatAttribute(NSOpenGLPFAColorSize), NSOpenGLPixelFormatAttribute(24),
+            NSOpenGLPixelFormatAttribute(NSOpenGLPFAAlphaSize), NSOpenGLPixelFormatAttribute(8),
+            NSOpenGLPixelFormatAttribute(NSOpenGLPFADoubleBuffer),
+            NSOpenGLPixelFormatAttribute(0),
         ]
-        guard let format = NSOpenGLPixelFormat(attributes: attrs) else {
-            fatalError("MacPlayer: no OpenGL pixel format")
-        }
-        return format
+        return NSOpenGLPixelFormat(attributes: attrs) ?? super.defaultPixelFormat()
     }
 
     override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect, pixelFormat: Self.defaultPixelFormat())
+        super.init(frame: frameRect)
         registerForDraggedTypes([.fileURL])
     }
 
@@ -72,10 +73,10 @@ final class VideoView: NSOpenGLView {
             onDraw()
         } else {
             // No player yet (window shown before ensurePlayer ran):
-            // clear to black through OpenGL.
+            // clear to black through OpenGL (see shim.h — Swift's
+            // `import OpenGL` does not expose the raw gl* functions).
             openGLContext?.makeCurrentContext()
-            glClearColor(0, 0, 0, 1)
-            glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
+            macplayer_gl_clear_black()
             openGLContext?.flushBuffer()
         }
     }
