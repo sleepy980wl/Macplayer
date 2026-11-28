@@ -7,15 +7,20 @@ import Foundation
 // MacPlayer renders with the `wid` path, NOT with the libmpv Render API
 // (`mpv_render_context_create`).
 //
-// `vo=gpu` (native Cocoa OpenGL) is the only video output used here, on
-// purpose: `vo=gpu-next` does not reliably render into an embedded `wid`
-// view on macOS, and on machines without MoltenVK it fell back to `gpu`
-// anyway. With `wid` + `vo=gpu`, libmpv creates an NSOpenGLView subview
-// of the given NSView — and an NSOpenGLView renders black when any of its
-// ancestors is layer-backed, so neither the video view nor the window's
-// content view may set `wantsLayer = true` (see VideoView below).
-// VideoToolbox zero-copy (`hwdec=videotoolbox`) works natively with this
-// path.
+// `vo=gpu` is the only video output used here, on purpose:
+// `vo=gpu-next` does not reliably render into an embedded `wid`
+// view on macOS. mpv 0.42 REMOVED the Cocoa OpenGL GPU context from
+// vo=gpu (video/out/gpu/context.c: the context list has no mac/cocoa
+// GL context — only vulkan_mac, vulkan_display and angle), so on
+// macOS the only working GPU context is macvk (MoltenVK). A clean
+// Mac has no Vulkan ICD at all, so macvk fails with
+// VK_ERROR_INCOMPATIBLE_DRIVER and mpv plays audio only
+// ("Video: no video") — the black screen in 1.0.13–1.0.16.
+// MoltenVK is bundled in Contents/Frameworks (see
+// scripts/build-deps.sh) and pointVulkanAtBundledMoltenVK() points
+// the Vulkan loader at its ICD manifest before mpv starts.
+// VideoToolbox zero-copy (`hwdec=videotoolbox`) works through
+// videotoolbox-pl on the Vulkan path, videotoolbox-copy fallback.
 
 /// Events the UI needs from the engine. All callbacks arrive on the main queue.
 protocol MPVPlayerDelegate: AnyObject {
@@ -149,6 +154,7 @@ final class MPVPlayer {
 
     private func createHandle(initialSubtitleDelay: Double) {
         setlocale(LC_NUMERIC, "C")
+        pointVulkanAtBundledMoltenVK()
 
         guard let handle = mpv_create() else {
             let msg = "播放引擎初始化失败（mpv_create 返回空）"
@@ -159,16 +165,18 @@ final class MPVPlayer {
         }
         self.handle = handle
 
-        // Video output / rendering: vo=gpu only, with the context pinned to
-        // the native Cocoa OpenGL path. gpu-next does not reliably render
-        // into an embedded wid view (black screen with audio still
-        // playing), and without MoltenVK it fell back to gpu anyway.
+        // Video output / rendering: vo=gpu, gpu-api/context left on
+        // auto so mpv picks macvk (the bundled MoltenVK driver — see
+        // the header comment). Do NOT pin gpu-api=opengl or
+        // gpu-context=mac: neither exists in mpv 0.42, and the pin
+        // silently leaves auto probing, which then fails for lack of
+        // a Vulkan driver (the 1.0.13–1.0.16 black screen).
         // hwdec=videotoolbox,videotoolbox-copy lets mpv fall back during
         // decoder creation for the current file instead of waiting for the
         // next.
         setOption("vo", "gpu")
-        setOption("gpu-api", "opengl")
-        setOption("gpu-context", "mac")
+        setOption("gpu-api", "auto")
+        setOption("gpu-context", "auto")
         setOption("hwdec", "videotoolbox,videotoolbox-copy")
         setOption("hwdec-codecs", "all")
 
@@ -328,6 +336,23 @@ final class MPVPlayer {
     }
 
     // MARK: - libmpv helpers
+
+    // Point the Vulkan loader at the MoltenVK driver bundled in
+    // Contents/Frameworks. Must run before mpv_create: the loader reads
+    // VK_ICD_FILENAMES when the first Vulkan instance is created (at
+    // video-output init), and a clean Mac has no Vulkan ICD at all.
+    // The manifest's library_path is "./libMoltenVK.dylib", relative
+    // to the manifest itself, so the dylib must sit next to it.
+    private func pointVulkanAtBundledMoltenVK() {
+        guard let frameworks = Bundle.main.privateFrameworksURL else { return }
+        let icd = frameworks.appendingPathComponent("MoltenVK_icd.json")
+        if FileManager.default.fileExists(atPath: icd.path) {
+            setenv("VK_ICD_FILENAMES", icd.path, 1)
+            NSLog("MacPlayer: using bundled MoltenVK ICD at \(icd.path)")
+        } else {
+            NSLog("MacPlayer: MoltenVK_icd.json not found in Frameworks; video output will fail on a clean Mac")
+        }
+    }
 
     private func setOption(_ name: String, _ value: String) {
         guard let handle else { return }

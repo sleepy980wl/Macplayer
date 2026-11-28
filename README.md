@@ -9,7 +9,7 @@ MacPlayer 是一个开源的 macOS 播放器：Apple Silicon arm64，macOS 13.0+
 ## 播放引擎：libmpv（LGPL）
 
 - 引擎是 **libmpv 的 LGPL 构建**：`meson -Dgpl=false`，FFmpeg 用 `--disable-gpl` 构建。
-- 渲染管线：`vo=gpu-next,gpu` + `gpu-api=auto` + `gpu-context=auto` + `hwdec=videotoolbox,videotoolbox-copy`，有 MoltenVK 时走 `gpu-next` + `macvk`，无 MoltenVK 的纯净 macOS 13+ 自动回退到原生 Cocoa OpenGL（`vo=gpu`）+ VideoToolbox 硬解，libass 渲染 ASS 字幕。
+- 渲染管线：`vo=gpu` + `gpu-api=auto` + `gpu-context=auto` + `hwdec=videotoolbox,videotoolbox-copy`，走 `macvk`（MoltenVK 驱动随应用一起打包在 `Contents/Frameworks/` 里，程序启动时用 `VK_ICD_FILENAMES` 指向它——mpv 0.42 已删掉 Cocoa OpenGL 上下文，纯净 macOS 上没有 MoltenVK 就没有视频输出，只能放音频），libass 渲染 ASS 字幕。
 - 硬解状态以 libmpv 报告的 `hwdec-current` 为准，`videotoolbox` 失败时自动切到 `videotoolbox-copy`。
 - 许可证合规：引擎以独立的动态库形式放在 `MacPlayer.app/Contents/Frameworks/`，install name 为 `@rpath`，用户可以替换兼容的库；构建脚本在 `scripts/build-deps.sh` 里，许可证文本在发布包的 `Contents/Resources/LICENSES/` 里。MacPlayer 自身的代码是 MIT（见 `LICENSE`）。
 - 不要抄 IINA 的代码：IINA 是 GPL-3.0，MacPlayer 只参考了它的架构思路（Swift 界面 + libmpv），代码全部自己写。

@@ -85,6 +85,22 @@ while :; do
     [ "$after" = "$before" ] && break
 done
 
+# MoltenVK ICD manifest: the Vulkan loader only finds the bundled
+# MoltenVK driver if VK_ICD_FILENAMES points at this file (see
+# MPVPlayer.pointVulkanAtBundledMoltenVK). It must sit next to
+# libMoltenVK.dylib — its library_path is "./libMoltenVK.dylib",
+# relative to this file. Without it, vo=gpu fails with
+# VK_ERROR_INCOMPATIBLE_DRIVER on a clean Mac (the 1.0.13–1.0.16
+# black screen).
+test -f "$APP/Contents/Frameworks/libMoltenVK.dylib" \
+    || { echo "error: libMoltenVK.dylib missing from Contents/Frameworks/ — run ./scripts/build-deps.sh first" >&2; exit 1; }
+if [ -f deps/share/vulkan/icd.d/MoltenVK_icd.json ]; then
+    cp -f deps/share/vulkan/icd.d/MoltenVK_icd.json "$APP/Contents/Frameworks/MoltenVK_icd.json"
+else
+    echo "error: MoltenVK_icd.json missing from deps — run ./scripts/build-deps.sh first" >&2
+    exit 1
+fi
+
 # Rewrite non-system references inside bundled dylibs to @rpath/<basename>.
 for bundled in "$APP"/Contents/Frameworks/*.dylib; do
     [ -e "$bundled" ] || continue
