@@ -325,6 +325,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
 
     private func ensurePlayer() {
         guard player == nil else { return }
+        // Make sure the video view has its real frame before mpv binds to
+        // it: creating the player before first layout can leave mpv with
+        // a zero-size view, which some video outputs never recover from.
+        window?.layoutIfNeeded()
         let mpv = MPVPlayer(
             videoView: videoView,
             initialVolume: PlaybackPreferences.volume,

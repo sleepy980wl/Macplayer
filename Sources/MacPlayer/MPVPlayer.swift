@@ -159,15 +159,16 @@ final class MPVPlayer {
         }
         self.handle = handle
 
-        // Video output / rendering: vo=gpu only. gpu-next does not
-        // reliably render into an embedded wid view (black screen with
-        // audio still playing), and without MoltenVK it fell back to gpu
-        // anyway. hwdec=videotoolbox,videotoolbox-copy lets mpv fall back
-        // during decoder creation for the current file instead of waiting
-        // for the next.
+        // Video output / rendering: vo=gpu only, with the context pinned to
+        // the native Cocoa OpenGL path. gpu-next does not reliably render
+        // into an embedded wid view (black screen with audio still
+        // playing), and without MoltenVK it fell back to gpu anyway.
+        // hwdec=videotoolbox,videotoolbox-copy lets mpv fall back during
+        // decoder creation for the current file instead of waiting for the
+        // next.
         setOption("vo", "gpu")
-        setOption("gpu-api", "auto")
-        setOption("gpu-context", "auto")
+        setOption("gpu-api", "opengl")
+        setOption("gpu-context", "mac")
         setOption("hwdec", "videotoolbox,videotoolbox-copy")
         setOption("hwdec-codecs", "all")
 
@@ -193,10 +194,17 @@ final class MPVPlayer {
             setOption("sub-delay", String(format: "%.1f", initialSubtitleDelay))
         }
 
-        setOption("osc", "no")
+        // Write mpv's own log to a file as well, so a black screen can be
+        // diagnosed from a normal Finder launch (no Terminal needed):
+        // ~/Library/Logs/MacPlayer/mpv.log
+        let mpvLogURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/MacPlayer/mpv.log")
+        try? FileManager.default.createDirectory(
+            at: mpvLogURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        setOption("log-file", mpvLogURL.path)
+
         setOption("osd-level", "0")
         setOption("input-default-bindings", "no")
-        setOption("ytdl", "no")
         setOption("keep-open", "no")
 
         var wid = Int64(Int(bitPattern: Unmanaged.passUnretained(videoView).toOpaque()))
@@ -206,6 +214,7 @@ final class MPVPlayer {
         if widResult < 0 {
             NSLog("MacPlayer: mpv_set_option wid failed: \(errorString(widResult))")
         }
+        NSLog("MacPlayer: video view frame \(videoView.frame), in window: \(videoView.window != nil)")
 
         let initResult = mpv_initialize(handle)
         if initResult < 0 {
@@ -216,6 +225,14 @@ final class MPVPlayer {
             initError = msg
             notifyError(msg)
             return
+        }
+
+        // Forward mpv's own log messages to NSLog, otherwise a failed video
+        // output leaves no trace at all (that is why the first black-screen
+        // log contained no mpv lines).
+        let logResult = mpv_request_log_messages(handle, "v")
+        if logResult < 0 {
+            NSLog("MacPlayer: mpv_request_log_messages failed: \(errorString(logResult))")
         }
 
         observe("time-pos", format: MPV_FORMAT_DOUBLE)
@@ -437,11 +454,35 @@ final class MPVPlayer {
                     self.handlePropertyChange(event)
                 } else if eventID == MPV_EVENT_FILE_LOADED {
                     self.checkHardwareDecode()
+                    self.logFileLoadedDiagnostics()
+                } else if eventID == MPV_EVENT_LOG_MESSAGE {
+                    self.handleLogMessage(event)
                 } else if eventID == MPV_EVENT_END_FILE {
                     self.handleEndFile(event)
                 }
             }
         }
+    }
+
+    /// Log what mpv thinks about the loaded file: codec, size, whether
+    /// video output is actually configured. This is the first thing to
+    /// check when the picture stays black while audio plays.
+    private func logFileLoadedDiagnostics() {
+        let codec = getStringProperty("video-codec") ?? "-"
+        let width = getStringProperty("width") ?? "-"
+        let height = getStringProperty("height") ?? "-"
+        let voConfigured = getStringProperty("vo-configured") ?? "-"
+        let hwdec = getStringProperty("hwdec-current") ?? ""
+        NSLog("MacPlayer: file loaded: video-codec=\(codec) size=\(width)x\(height) vo-configured=\(voConfigured) hwdec-current=\(hwdec.isEmpty ? "-" : hwdec)")
+    }
+
+    private func handleLogMessage(_ event: UnsafeMutablePointer<mpv_event>) {
+        guard let raw = event.pointee.data else { return }
+        let msg = raw.assumingMemoryBound(to: mpv_event_log_message.self).pointee
+        guard let prefix = msg.prefix, let text = msg.text else { return }
+        let textStr = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !textStr.isEmpty else { return }
+        NSLog("MacPlayer: mpv [\(String(cString: prefix))] \(textStr)")
     }
 
     private func handleEndFile(_ event: UnsafeMutablePointer<mpv_event>) {
