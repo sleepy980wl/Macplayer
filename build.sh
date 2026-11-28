@@ -145,13 +145,17 @@ fi
 # local builds and CI builds produce identical, signature-sealed bundles.
 mkdir -p "$APP/Contents/Resources/LICENSES"
 [ -f LICENSE ] && cp -f LICENSE "$APP/Contents/Resources/LICENSES/MacPlayer-MIT-LICENSE.txt"
-for f in deps/share/doc/*/LICENSE deps/share/doc/*/COPYING deps/share/licenses/*; do
+for f in deps/share/doc/*/*LICENSE* deps/share/doc/*/*LICENCE* deps/share/doc/*/*COPYING* \
+         deps/share/licenses/* deps/share/licenses/*/* \
+         .deps-build/src/*/LICENSE* .deps-build/src/*/LICENCE* .deps-build/src/*/COPYING*; do
     # Prefix with the parent directory name so same-named files
     # (e.g. several packages' LICENSE) do not overwrite each other.
-    if [ -f "$f" ]; then
-        dest="$(basename "$(dirname "$f")")-$(basename "$f")"
-        cp -f "$f" "$APP/Contents/Resources/LICENSES/$dest" 2>/dev/null || true
-    fi
+    # Many deps install no licence file at all (e.g. libjpeg-turbo only
+    # installs LICENSE.md, meson deps install none), so also collect from
+    # the downloaded source trees, which always carry the licence text.
+    [ -f "$f" ] || continue
+    dest="$(basename "$(dirname "$f")")-$(basename "$f")"
+    cp -f "$f" "$APP/Contents/Resources/LICENSES/$dest" 2>/dev/null || true
 done
 cat > "$APP/Contents/Resources/LICENSES/README.txt" <<'LICEOF'
 Third-party licences (LGPL)
