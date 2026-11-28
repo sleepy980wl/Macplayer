@@ -388,6 +388,31 @@ enum SubtitleHTTP {
     }
 
     static func fetchData(url: URL, headers: [String: String] = [:], timeout: TimeInterval = 5) async throws -> Data {
+        // Subtitle CDNs often hand out plain http:// file links, which
+        // App Transport Security blocks ("needs a secure connection").
+        // Prefer the https version of the same URL; fall back to the
+        // original (covered by the narrow ATS exception in Info.plist)
+        // when https fails. Failures log host + path (never the query,
+        // which may carry a token) so a future failure is diagnosable.
+        if url.scheme == "http", var secure = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            secure.scheme = "https"
+            if let secureURL = secure.url {
+                do {
+                    return try await fetchDataOnce(url: secureURL, headers: headers, timeout: timeout)
+                } catch {
+                    NSLog("MacPlayer: https subtitle download failed for \(secureURL.host ?? "")\(secureURL.path), falling back to http: \(error)")
+                }
+            }
+        }
+        do {
+            return try await fetchDataOnce(url: url, headers: headers, timeout: timeout)
+        } catch {
+            NSLog("MacPlayer: subtitle download failed for \(url.host ?? "")\(url.path): \(error)")
+            throw error
+        }
+    }
+
+    private static func fetchDataOnce(url: URL, headers: [String: String], timeout: TimeInterval) async throws -> Data {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "GET"
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
