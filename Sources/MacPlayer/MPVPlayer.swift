@@ -341,16 +341,17 @@ final class MPVPlayer {
     // Contents/Frameworks. Must run before mpv_create: the loader reads
     // VK_ICD_FILENAMES when the first Vulkan instance is created (at
     // video-output init), and a clean Mac has no Vulkan ICD at all.
-    // The manifest's library_path is "./libMoltenVK.dylib", relative
-    // to the manifest itself, so the dylib must sit next to it.
+    // The manifest itself lives in Contents/Resources (a loose .json in
+    // Frameworks breaks `codesign --verify --deep`); its library_path
+    // is "../Frameworks/libMoltenVK.dylib", relative to the manifest.
     private func pointVulkanAtBundledMoltenVK() {
-        guard let frameworks = Bundle.main.privateFrameworksURL else { return }
-        let icd = frameworks.appendingPathComponent("MoltenVK_icd.json")
+        guard let resources = Bundle.main.resourceURL else { return }
+        let icd = resources.appendingPathComponent("MoltenVK_icd.json")
         if FileManager.default.fileExists(atPath: icd.path) {
             setenv("VK_ICD_FILENAMES", icd.path, 1)
             NSLog("MacPlayer: using bundled MoltenVK ICD at \(icd.path)")
         } else {
-            NSLog("MacPlayer: MoltenVK_icd.json not found in Frameworks; video output will fail on a clean Mac")
+            NSLog("MacPlayer: MoltenVK_icd.json not found in Resources; video output will fail on a clean Mac")
         }
     }
 
