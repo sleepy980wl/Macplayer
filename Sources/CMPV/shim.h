@@ -8,7 +8,6 @@
 #include <mpv/render_gl.h>
 
 #include <dlfcn.h>
-#include <OpenGL/gl.h>
 
 // OpenGL entry-point lookup for the Render API. The OpenGL framework
 // on arm64 does NOT export CGLGetProcAddress (the linker says the
@@ -19,13 +18,6 @@
 // here instead of in Swift.)
 static inline void *macplayer_gl_get_proc_address(const char *name) {
     return dlsym(RTLD_DEFAULT, name);
-}
-
-// Clear the default framebuffer to black. Used by VideoView before
-// the player exists.
-static inline void macplayer_gl_clear_black(void) {
-    glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
 }
 
 #endif

@@ -1,5 +1,4 @@
 import AppKit
-import CMPV
 import Foundation
 import OpenGL
 
@@ -32,35 +31,36 @@ private enum PlaybackPreferences {
     }
 }
 
-// MARK: - Video view (NSOpenGLView for the libmpv Render API)
+// MARK: - Video view (plain NSView + explicit NSOpenGLContext)
 //
 // The video is rendered by mpv's Render API (OpenGL backend) into
-// this view's default framebuffer — see MPVPlayer.renderFrame().
-// It MUST be an NSOpenGLView, not a plain NSView: the render API
-// needs a CGL context current on the rendering thread, and this view
-// owns that context. Do NOT set wantsLayer on it (an OpenGL view
-// inside a layer-backed hierarchy renders black).
+// this view's framebuffer — see MPVPlayer.renderFrame(). The GL
+// context is an NSOpenGLContext created here on first use and
+// attached with setView(_:); the render API only needs a CGL
+// context current on the rendering thread, it does not care who
+// owns it.
+//
+// This used to be an NSOpenGLView (v1.1.1). That crashed at launch
+// on Carol's Mac (MacBookAir10,1, macOS 13.7.8, crash report
+// 2026-11-29 00:32 +0800): EXC_BREAKPOINT in
+// VideoView.init(frame:pixelFormat:) — NSOpenGLView's failable
+// designated initializer failing inside the non-failable
+// init(frame:) path, before any window, player or mpv code ran.
+// So the view is a plain NSView now and the context is created
+// explicitly; every failure here degrades to a black view with a
+// log line, never a launch crash.
+//
+// Do NOT set wantsLayer on this view or on the window's content
+// view: an OpenGL context attached to a layer-backed view renders
+// black.
 
-final class VideoView: NSOpenGLView {
+final class VideoView: NSView {
     var onDropURLs: (([URL]) -> Void)?
     /// Called from draw(_:) so AppKit-driven redraws (resize, expose)
     /// re-render the current frame. Set by ensurePlayer().
     var onDraw: (() -> Void)?
 
-    // NSOpenGLView's init(frame:) uses this class method for its pixel
-    // format, so overriding it is how a custom format is supplied.
-    // (The PFA constants are imported as Int, hence the explicit
-    // NSOpenGLPixelFormatAttribute conversions.)
-    override class func defaultPixelFormat() -> NSOpenGLPixelFormat {
-        let attrs: [NSOpenGLPixelFormatAttribute] = [
-            NSOpenGLPixelFormatAttribute(NSOpenGLPFAAccelerated),
-            NSOpenGLPixelFormatAttribute(NSOpenGLPFAColorSize), NSOpenGLPixelFormatAttribute(24),
-            NSOpenGLPixelFormatAttribute(NSOpenGLPFAAlphaSize), NSOpenGLPixelFormatAttribute(8),
-            NSOpenGLPixelFormatAttribute(NSOpenGLPFADoubleBuffer),
-            NSOpenGLPixelFormatAttribute(0),
-        ]
-        return NSOpenGLPixelFormat(attributes: attrs) ?? super.defaultPixelFormat()
-    }
+    private var glContext: NSOpenGLContext?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -69,16 +69,60 @@ final class VideoView: NSOpenGLView {
 
     required init?(coder: NSCoder) { nil }
 
+    /// Create the view's OpenGL context on first use and make it
+    /// current. Called only after the view is in a window (rendering
+    /// starts in showWindow), so setView(_:) binds a live drawable.
+    /// Returns nil when no context could be created — callers must
+    /// treat nil as "show black", never as a crash. (The PFA
+    /// constants are imported as Int, hence the explicit
+    /// NSOpenGLPixelFormatAttribute conversions.)
+    func currentGLContext() -> NSOpenGLContext? {
+        if glContext == nil {
+            glContext = Self.makeGLContext(for: self)
+        }
+        guard let ctx = glContext else { return nil }
+        ctx.update()
+        ctx.makeCurrentContext()
+        return ctx
+    }
+
+    func flushGL() {
+        glContext?.flushBuffer()
+    }
+
+    private static func makeGLContext(for view: NSView) -> NSOpenGLContext? {
+        let attrs: [NSOpenGLPixelFormatAttribute] = [
+            NSOpenGLPixelFormatAttribute(NSOpenGLPFAAccelerated),
+            NSOpenGLPixelFormatAttribute(NSOpenGLPFAColorSize), NSOpenGLPixelFormatAttribute(24),
+            NSOpenGLPixelFormatAttribute(NSOpenGLPFADoubleBuffer),
+            NSOpenGLPixelFormatAttribute(0),
+        ]
+        // Lenient fallback: drop the accelerated requirement.
+        let format = NSOpenGLPixelFormat(attributes: attrs)
+            ?? NSOpenGLPixelFormat(attributes: [
+                NSOpenGLPixelFormatAttribute(NSOpenGLPFAColorSize), NSOpenGLPixelFormatAttribute(24),
+                NSOpenGLPixelFormatAttribute(NSOpenGLPFADoubleBuffer),
+                NSOpenGLPixelFormatAttribute(0),
+            ])
+        guard let format else {
+            NSLog("MacPlayer: no OpenGL pixel format")
+            return nil
+        }
+        guard let ctx = NSOpenGLContext(format: format, share: nil) else {
+            NSLog("MacPlayer: could not create NSOpenGLContext")
+            return nil
+        }
+        ctx.setView(view)
+        return ctx
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if let onDraw {
             onDraw()
         } else {
-            // No player yet (window shown before ensurePlayer ran):
-            // clear to black through OpenGL (see shim.h — Swift's
-            // `import OpenGL` does not expose the raw gl* functions).
-            openGLContext?.makeCurrentContext()
-            macplayer_gl_clear_black()
-            openGLContext?.flushBuffer()
+            // No player yet (window shown before ensurePlayer ran).
+            NSColor.black.setFill()
+            dirtyRect.fill()
         }
     }
 
@@ -198,9 +242,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
 
     private func buildUI() {
         guard let window, let content = window.contentView else { return }
-        // Do NOT set wantsLayer on the content view: the video view is
-        // an NSOpenGLView, and an OpenGL view inside a layer-backed
-        // hierarchy renders black (see VideoView above).
+        // Do NOT set wantsLayer on the content view: the video view
+        // renders through an NSOpenGLContext attached to it, and an
+        // OpenGL-backed view inside a layer-backed hierarchy renders
+        // black (see VideoView above).
 
         // Playlist sidebar (left).
         let scroll = playlistScrollView

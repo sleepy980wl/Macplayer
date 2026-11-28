@@ -20,9 +20,12 @@ import Foundation
 //
 // So: `vo=libmpv`, and after mpv_initialize we create a render
 // context (API_TYPE "opengl", OPENGL_INIT_PARAMS with dlsym-based
-// as get_proc_address) and render each new frame into our own
-// NSOpenGLView's default framebuffer (FBO 0, FLIP_Y=1). mpv needs a
-// CGL context current on the calling thread for every mpv_render_*
+// as get_proc_address) and render each new frame into our own video
+// view's framebuffer (FBO 0, FLIP_Y=1). The view is a plain NSView
+// with an explicitly created NSOpenGLContext attached (see
+// VideoView): NSOpenGLView's init crashed at launch in v1.1.1
+// (EXC_BREAKPOINT in init(frame:pixelFormat:), before any mpv code
+// ran). mpv needs a CGL context current on the calling thread for
 // call (render_gl.h: "macOS: CGL is required"). VideoToolbox
 // zero-copy hwdec works through the render API as well
 // (`hwdec=videotoolbox`, videotoolbox-copy fallback).
@@ -185,7 +188,7 @@ final class MPVPlayer {
         // callbacks, so no frame can be requested after this point.
         if let rc = currentRenderContext {
             mpv_render_context_set_update_callback(rc, nil, nil)
-            videoView.openGLContext?.makeCurrentContext()
+            _ = videoView.currentGLContext()
             mpv_render_context_free(rc)
         }
 
@@ -300,7 +303,7 @@ final class MPVPlayer {
     // MARK: - Render API (OpenGL)
 
     /// Create the render context that makes mpv draw into our own
-    /// NSOpenGLView instead of opening its own window. Must run after
+    /// video view instead of opening its own window. Must run after
     /// mpv_initialize and BEFORE any file is loaded: without a render
     /// context, video init "will revert to a VO that creates its own
     /// window" (render.h). Runs on the main thread (createHandle is
@@ -308,7 +311,9 @@ final class MPVPlayer {
     /// later render happens.
     private func createRenderContext() {
         guard let handle else { return }
-        guard let glContext = videoView.openGLContext else {
+        // currentGLContext() creates the view's NSOpenGLContext on
+        // first use and makes it current; nil means no GL at all.
+        guard videoView.currentGLContext() != nil else {
             let msg = "播放引擎初始化失败：无法创建 OpenGL 上下文"
             NSLog("MacPlayer: no NSOpenGLContext for video view")
             initError = msg
@@ -317,7 +322,6 @@ final class MPVPlayer {
         }
         // Every mpv_render_* call needs a CGL context current on the
         // calling thread, and it must be the same context every time.
-        glContext.makeCurrentContext()
         var renderCtx: OpaquePointer?
         let result: Int32 = "opengl".withCString { apiTypePtr in
             var glParams = mpv_opengl_init_params(
@@ -363,8 +367,7 @@ final class MPVPlayer {
     /// redraws (resize, expose).
     func renderFrame() {
         guard !isShutDown, let renderCtx = renderContext else { return }
-        guard let glContext = videoView.openGLContext else { return }
-        glContext.makeCurrentContext()
+        guard videoView.currentGLContext() != nil else { return }
         let size = videoView.convertToBacking(videoView.bounds).size
         var fbo = mpv_opengl_fbo(
             fbo: 0,
@@ -386,7 +389,7 @@ final class MPVPlayer {
                 }
             }
         }
-        glContext.flushBuffer()
+        videoView.flushGL()
     }
 
     /// Update-callback entry point (already on the main queue).
