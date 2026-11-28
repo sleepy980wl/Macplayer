@@ -39,11 +39,9 @@ mkdir -p "$DEPS" "$BUILD" "$BUILD/src"
 # -mmacosx-version-min=13.0, and build.sh fails the build if any
 # bundled binary still declares minos > 13.0. The 4 X11 bottles are
 # dropped entirely (mpv is built with -Dx11=disabled; macOS does not
-# need X11). MoltenVK IS bundled (since v1.0.17): its dylib goes to
-# deps/lib and its ICD manifest to deps/share/vulkan/icd.d — see the
-# MoltenVK section below. Without it, vo=gpu finds no Vulkan driver
-# on a clean Mac (mpv 0.42 has no Cocoa OpenGL context left) and plays
-# audio only.
+# need X11). MoltenVK is NOT bundled (removed in v1.1.1): the video
+# is rendered through the libmpv Render API (OpenGL backend), not
+# through vo=gpu/macvk, so no Vulkan driver is needed at all.
 brew install meson ninja pkg-config nasm autoconf automake libtool cmake
 
 verify_sha256() {
@@ -308,43 +306,6 @@ cmake_build "$BUILD/src/Vulkan-Loader-vulkan-sdk-${VULKAN_VERSION}" \
     -DBUILD_WSI_XCB_SUPPORT=OFF -DBUILD_WSI_XLIB_SUPPORT=OFF \
     -DBUILD_WSI_WAYLAND_SUPPORT=OFF \
     -DCMAKE_PREFIX_PATH="$DEPS;/opt/homebrew"
-
-# --- MoltenVK (the Vulkan driver for macOS) ---
-# mpv 0.42 removed the Cocoa OpenGL GPU context from vo=gpu (verified
-# in mpv's video/out/gpu/context.c: the context list has no mac/cocoa
-# GL context, only vulkan_mac / vulkan_display / angle). On a clean Mac
-# there is no Vulkan ICD at all, so vo=gpu fails with
-# VK_ERROR_INCOMPATIBLE_DRIVER and mpv plays audio only ("Video: no
-# video" — the 1.0.13–1.0.16 black screen, diagnosed from mpv.log).
-# Bundle MoltenVK's dylib + ICD manifest so macvk always finds a
-# driver: the dylib goes to deps/lib (build.sh bundles it into
-# Contents/Frameworks like every other dylib); the ICD manifest goes
-# to deps/share/vulkan/icd.d (build.sh copies it next to the dylib —
-# the manifest's library_path is "./libMoltenVK.dylib", relative to
-# its own directory). SHA256 measured 2026-11-28 from the downloaded
-# tarball. The tar also carries MoltenVK's Apache-2.0 LICENSE, which
-# build.sh's licence collection picks up from .deps-build/src/.
-MOLTENVK_VERSION="1.4.1"
-MOLTENVK_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/v${MOLTENVK_VERSION}/MoltenVK-macos.tar"
-MOLTENVK_SHA256="5ea0c259df7ded9a275444820f09cced54d6e5a7c7a31d262de62a5cdb7e15cf"
-
-MVK_TAR="$BUILD/src/MoltenVK-macos-${MOLTENVK_VERSION}.tar"
-download "$MOLTENVK_URL" "$MVK_TAR"
-verify_sha256 "$MVK_TAR" "$MOLTENVK_SHA256" "MoltenVK"
-if [ ! -d "$BUILD/src/MoltenVK" ]; then
-    tar -xf "$MVK_TAR" -C "$BUILD/src"
-fi
-MVK_DYLIB="$BUILD/src/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib"
-MVK_ICD="$BUILD/src/MoltenVK/MoltenVK/dynamic/dylib/macOS/MoltenVK_icd.json"
-test -f "$MVK_DYLIB" || { echo "error: libMoltenVK.dylib not found in MoltenVK tar" >&2; exit 1; }
-test -f "$MVK_ICD" || { echo "error: MoltenVK_icd.json not found in MoltenVK tar" >&2; exit 1; }
-cp -f "$MVK_DYLIB" "$DEPS/lib/libMoltenVK.dylib"
-chmod +w "$DEPS/lib/libMoltenVK.dylib"
-mkdir -p "$DEPS/share/vulkan/icd.d"
-cp -f "$MVK_ICD" "$DEPS/share/vulkan/icd.d/MoltenVK_icd.json"
-# Keep deps/ self-consistent (build.sh rewrites bundled dylibs to
-# @rpath again when copying them into the app).
-install_name_tool -id @rpath/libMoltenVK.dylib "$DEPS/lib/libMoltenVK.dylib"
 
 # --- shaderc stack (libplacebo's GLSL -> SPIR-V compiler) ---
 # shaderc, glslang and SPIRV-Tools are the Vulkan SDK 1.4.313.0 set;

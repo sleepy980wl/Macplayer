@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OpenGL
 
 // MARK: - Persisted playback preferences
 
@@ -30,25 +31,53 @@ private enum PlaybackPreferences {
     }
 }
 
-// MARK: - Video view (drag & drop target for libmpv `wid`)
+// MARK: - Video view (NSOpenGLView for the libmpv Render API)
+//
+// The video is rendered by mpv's Render API (OpenGL backend) into
+// this view's default framebuffer — see MPVPlayer.renderFrame().
+// It MUST be an NSOpenGLView, not a plain NSView: the render API
+// needs a CGL context current on the rendering thread, and this view
+// owns that context. Do NOT set wantsLayer on it (an OpenGL view
+// inside a layer-backed hierarchy renders black).
 
-final class VideoView: NSView {
+final class VideoView: NSOpenGLView {
     var onDropURLs: (([URL]) -> Void)?
+    /// Called from draw(_:) so AppKit-driven redraws (resize, expose)
+    /// re-render the current frame. Set by ensurePlayer().
+    var onDraw: (() -> Void)?
+
+    private static func defaultPixelFormat() -> NSOpenGLPixelFormat {
+        let attrs: [NSOpenGLPixelFormatAttribute] = [
+            NSOpenGLPFAAccelerated,
+            NSOpenGLPFAColorSize, 24,
+            NSOpenGLPFAAlphaSize, 8,
+            NSOpenGLPFADoubleBuffer,
+            0,
+        ]
+        guard let format = NSOpenGLPixelFormat(attributes: attrs) else {
+            fatalError("MacPlayer: no OpenGL pixel format")
+        }
+        return format
+    }
 
     override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        // Do NOT set wantsLayer = true here: libmpv's Cocoa video output
-        // renders into an NSOpenGLView subview, and an OpenGL view inside
-        // a layer-backed hierarchy renders black (audio keeps playing).
-        // The black background is painted in draw(_:) instead.
+        super.init(frame: frameRect, pixelFormat: Self.defaultPixelFormat())
         registerForDraggedTypes([.fileURL])
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.setFill()
-        dirtyRect.fill()
+        if let onDraw {
+            onDraw()
+        } else {
+            // No player yet (window shown before ensurePlayer ran):
+            // clear to black through OpenGL.
+            openGLContext?.makeCurrentContext()
+            glClearColor(0, 0, 0, 1)
+            glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
+            openGLContext?.flushBuffer()
+        }
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -167,9 +196,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
 
     private func buildUI() {
         guard let window, let content = window.contentView else { return }
-        // Do NOT set wantsLayer on the content view: it would make the
-        // video view's libmpv NSOpenGLView subview render black (see
-        // VideoView above).
+        // Do NOT set wantsLayer on the content view: the video view is
+        // an NSOpenGLView, and an OpenGL view inside a layer-backed
+        // hierarchy renders black (see VideoView above).
 
         // Playlist sidebar (left).
         let scroll = playlistScrollView
@@ -377,6 +406,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         )
         mpv.delegate = self
         player = mpv
+        // AppKit-driven redraws (resize, expose) re-render the frame.
+        videoView.onDraw = { [weak mpv] in mpv?.renderFrame() }
         if let err = mpv.initError {
             statusLabel.stringValue = err
         }

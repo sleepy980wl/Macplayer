@@ -1,26 +1,57 @@
 import AppKit
 import CMPV
 import Foundation
+import OpenGL
 
 // MARK: - Rendering choice (read this before changing it)
 //
-// MacPlayer renders with the `wid` path, NOT with the libmpv Render API
-// (`mpv_render_context_create`).
+// MacPlayer renders with the libmpv Render API
+// (`mpv_render_context_create`, OpenGL backend), NOT with the `wid`
+// option.
 //
-// `vo=gpu` is the only video output used here, on purpose:
-// `vo=gpu-next` does not reliably render into an embedded `wid`
-// view on macOS. mpv 0.42 REMOVED the Cocoa OpenGL GPU context from
-// vo=gpu (video/out/gpu/context.c: the context list has no mac/cocoa
-// GL context — only vulkan_mac, vulkan_display and angle), so on
-// macOS the only working GPU context is macvk (MoltenVK). A clean
-// Mac has no Vulkan ICD at all, so macvk fails with
-// VK_ERROR_INCOMPATIBLE_DRIVER and mpv plays audio only
-// ("Video: no video") — the black screen in 1.0.13–1.0.16.
-// MoltenVK is bundled in Contents/Frameworks (see
-// scripts/build-deps.sh) and pointVulkanAtBundledMoltenVK() points
-// the Vulkan loader at its ICD manifest before mpv starts.
-// VideoToolbox zero-copy (`hwdec=videotoolbox`) works through
-// videotoolbox-pl on the Vulkan path, videotoolbox-copy fallback.
+// `wid` does NOT work on macOS in mpv 0.42: no macOS video code reads
+// the WinID at all (grep WinID in mpv's video/out — only android,
+// mediacodec_embed, x11 and w32 use it). `vo=gpu`'s MacCommon always
+// creates its OWN NSView + NSWindow (video/out/mac/common.swift:
+// initView/initWindow), so with `wid` the picture opens in a separate
+// window instead of inside the app — the 1.0.18 bug. The render API
+// is the only supported embedding path (render.h: "using the render
+// API is recommended, because window embedding can cause various
+// issues"), and it is also what IINA uses.
+//
+// So: `vo=libmpv`, and after mpv_initialize we create a render
+// context (API_TYPE "opengl", OPENGL_INIT_PARAMS with CGLGetProcAddress
+// as get_proc_address) and render each new frame into our own
+// NSOpenGLView's default framebuffer (FBO 0, FLIP_Y=1). mpv needs a
+// CGL context current on the calling thread for every mpv_render_*
+// call (render_gl.h: "macOS: CGL is required"). VideoToolbox
+// zero-copy hwdec works through the render API as well
+// (`hwdec=videotoolbox`, videotoolbox-copy fallback).
+//
+// MoltenVK is NOT needed anymore (the render API uses OpenGL, not
+// Vulkan) and was removed in v1.1.1: no bundled libMoltenVK.dylib,
+// no VK_ICD_FILENAMES. vo=gpu + macvk is gone with it — do NOT
+// bring back `wid` or `vo=gpu` expecting embedding to work.
+
+// C callbacks for the render API. They must be plain global functions
+// (no captures) so Swift can pass them as C function pointers.
+
+/// mpv_render_context_set_update_callback target: mpv has a new frame.
+/// Runs on an mpv thread — never render here, just ask the main thread
+/// to draw (rendering from inside this callback is forbidden by the
+/// render API's threading rules).
+private func mpvRenderUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
+    guard let ctx else { return }
+    let player = Unmanaged<MPVPlayer>.fromOpaque(ctx).takeUnretainedValue()
+    DispatchQueue.main.async { player.requestRender() }
+}
+
+/// mpv_opengl_init_params.get_proc_address: hand mpv the OpenGL entry
+/// points it needs (CGL is the macOS loader for this).
+private func mpvGLGetProcAddress(_ ctx: UnsafeMutableRawPointer?, _ name: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? {
+    guard let name else { return nil }
+    return CGLGetProcAddress(name)
+}
 
 /// Events the UI needs from the engine. All callbacks arrive on the main queue.
 protocol MPVPlayerDelegate: AnyObject {
@@ -36,8 +67,11 @@ protocol MPVPlayerDelegate: AnyObject {
 final class MPVPlayer {
     weak var delegate: MPVPlayerDelegate?
 
-    private let videoView: NSView
+    private let videoView: VideoView
     private var handle: OpaquePointer?
+    /// Render context for the OpenGL backend (created once, after
+    /// mpv_initialize; must be freed before the mpv core is destroyed).
+    private var renderContext: OpaquePointer?
     private let commandQueue = DispatchQueue(label: "com.macplayer.mpv-command")
     private let stateLock = NSLock()
     private let eventGroup = DispatchGroup()
@@ -114,7 +148,7 @@ final class MPVPlayer {
 
     private(set) var initError: String?
 
-    init(videoView: NSView, initialVolume: Double = 100, initialSpeed: Double = 1, initialSubtitleDelay: Double = 0) {
+    init(videoView: VideoView, initialVolume: Double = 100, initialSpeed: Double = 1, initialSubtitleDelay: Double = 0) {
         self.videoView = videoView
         self._volume = min(100, max(0, initialVolume))
         self._speed = min(4, max(0.25, initialSpeed))
@@ -126,6 +160,7 @@ final class MPVPlayer {
     }
 
     /// Cleanly stop the event loop and destroy the libmpv handle.
+    /// Safe to call from the main thread (e.g. windowWillClose).
     func shutdown() {
         stateLock.lock()
         if isShutDown {
@@ -135,6 +170,9 @@ final class MPVPlayer {
         isShutDown = true
         eventThreadRunning = false
         let currentHandle = handle
+        let currentRenderContext = renderContext
+        handle = nil
+        renderContext = nil
         stateLock.unlock()
 
         if let currentHandle {
@@ -142,9 +180,29 @@ final class MPVPlayer {
         }
         _ = eventGroup.wait(timeout: .now() + 2.0)
 
-        commandQueue.sync {
-            if let h = self.handle {
-                self.handle = nil
+        // Free the render context on the MAIN thread with the GL context
+        // current (the render API requires a current CGL context for
+        // every mpv_render_* call). Freeing it also stops the update
+        // callbacks, so no frame can be requested after this point.
+        if let rc = currentRenderContext {
+            mpv_render_context_set_update_callback(rc, nil, nil)
+            videoView.openGLContext?.makeCurrentContext()
+            mpv_render_context_free(rc)
+        }
+
+        // Destroy the mpv core on a BACKGROUND queue, never with a
+        // synchronous call from the main thread: mpv_terminate_destroy
+        // tears down the video output, and (in the vo=gpu days) that
+        // ran MacCommon.uninit on mpv's vo thread, which dispatch_sync's
+        // to the MAIN queue. A synchronous destroy from the main thread
+        // deadlocked — main waited for the vo thread while the vo thread
+        // waited for main — and the app hung on every window close
+        // (1.0.18 hang report: 32 s unresponsive, force-quit).
+        // The async destroy keeps main free, so any main-queue work
+        // mpv needs during teardown can run. The process may exit
+        // before the destroy finishes; that is fine.
+        if let h = currentHandle {
+            commandQueue.async {
                 mpv_terminate_destroy(h)
             }
         }
@@ -154,7 +212,6 @@ final class MPVPlayer {
 
     private func createHandle(initialSubtitleDelay: Double) {
         setlocale(LC_NUMERIC, "C")
-        pointVulkanAtBundledMoltenVK()
 
         guard let handle = mpv_create() else {
             let msg = "播放引擎初始化失败（mpv_create 返回空）"
@@ -165,18 +222,13 @@ final class MPVPlayer {
         }
         self.handle = handle
 
-        // Video output / rendering: vo=gpu, gpu-api/context left on
-        // auto so mpv picks macvk (the bundled MoltenVK driver — see
-        // the header comment). Do NOT pin gpu-api=opengl or
-        // gpu-context=mac: neither exists in mpv 0.42, and the pin
-        // silently leaves auto probing, which then fails for lack of
-        // a Vulkan driver (the 1.0.13–1.0.16 black screen).
+        // Video output / rendering: vo=libmpv, i.e. the Render API —
+        // see the header comment. There is no `wid` option anymore:
+        // mpv 0.42 ignores it on macOS and opens its own window.
         // hwdec=videotoolbox,videotoolbox-copy lets mpv fall back during
         // decoder creation for the current file instead of waiting for the
         // next.
-        setOption("vo", "gpu")
-        setOption("gpu-api", "auto")
-        setOption("gpu-context", "auto")
+        setOption("vo", "libmpv")
         setOption("hwdec", "videotoolbox,videotoolbox-copy")
         setOption("hwdec-codecs", "all")
 
@@ -215,13 +267,6 @@ final class MPVPlayer {
         setOption("input-default-bindings", "no")
         setOption("keep-open", "no")
 
-        var wid = Int64(Int(bitPattern: Unmanaged.passUnretained(videoView).toOpaque()))
-        let widResult = withUnsafePointer(to: &wid) { ptr in
-            mpv_set_option(handle, "wid", MPV_FORMAT_INT64, UnsafeMutableRawPointer(mutating: ptr))
-        }
-        if widResult < 0 {
-            NSLog("MacPlayer: mpv_set_option wid failed: \(errorString(widResult))")
-        }
         NSLog("MacPlayer: video view frame \(videoView.frame), in window: \(videoView.window != nil)")
 
         let initResult = mpv_initialize(handle)
@@ -249,7 +294,93 @@ final class MPVPlayer {
         observe("volume", format: MPV_FORMAT_DOUBLE)
         observe("speed", format: MPV_FORMAT_DOUBLE)
         observe("hwdec-current", format: MPV_FORMAT_STRING)
+        createRenderContext()
         startEventLoop()
+    }
+
+    // MARK: - Render API (OpenGL)
+
+    /// Create the render context that makes mpv draw into our own
+    /// NSOpenGLView instead of opening its own window. Must run after
+    /// mpv_initialize and BEFORE any file is loaded: without a render
+    /// context, video init "will revert to a VO that creates its own
+    /// window" (render.h). Runs on the main thread (createHandle is
+    /// called from ensurePlayer on main), which is also where every
+    /// later render happens.
+    private func createRenderContext() {
+        guard let handle else { return }
+        guard let glContext = videoView.openGLContext else {
+            let msg = "播放引擎初始化失败：无法创建 OpenGL 上下文"
+            NSLog("MacPlayer: no NSOpenGLContext for video view")
+            initError = msg
+            notifyError(msg)
+            return
+        }
+        // Every mpv_render_* call needs a CGL context current on the
+        // calling thread, and it must be the same context every time.
+        glContext.makeCurrentContext()
+        var renderCtx: OpaquePointer?
+        let result: Int32 = "opengl".withCString { apiTypePtr in
+            var glParams = mpv_opengl_init_params(
+                get_proc_address: mpvGLGetProcAddress,
+                get_proc_address_ctx: nil
+            )
+            var params: [mpv_render_param] = [
+                mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(mutating: apiTypePtr)),
+                mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: &glParams),
+                mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
+            ]
+            return params.withUnsafeMutableBufferPointer { buf in
+                mpv_render_context_create(&renderCtx, handle, buf.baseAddress)
+            }
+        }
+        if result < 0 {
+            let msg = "播放引擎初始化失败：\(errorString(result))"
+            NSLog("MacPlayer: mpv_render_context_create failed: \(errorString(result))")
+            initError = msg
+            notifyError(msg)
+            return
+        }
+        guard let renderCtx else {
+            NSLog("MacPlayer: mpv_render_context_create returned no context")
+            return
+        }
+        renderContext = renderCtx
+        mpv_render_context_set_update_callback(
+            renderCtx, mpvRenderUpdateCallback,
+            Unmanaged.passUnretained(self).toOpaque())
+        NSLog("MacPlayer: render context created (OpenGL)")
+    }
+
+    /// Called on the main thread when mpv has a new frame (via the
+    /// update callback). Renders directly instead of going through
+    /// setNeedsDisplay, so the frame shows with no AppKit coalescing
+    /// delay. Also called from VideoView.draw(_:) for AppKit-driven
+    /// redraws (resize, expose).
+    func renderFrame() {
+        guard !isShutDown, let renderCtx = renderContext else { return }
+        guard let glContext = videoView.openGLContext else { return }
+        glContext.makeCurrentContext()
+        let size = videoView.convertToBacking(videoView.bounds).size
+        var fbo = mpv_opengl_fbo(
+            fbo: 0,
+            w: Int32(size.width), h: Int32(size.height),
+            internal_format: 0)
+        var flip: Int32 = 1
+        var params: [mpv_render_param] = [
+            mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: &fbo),
+            mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: &flip),
+            mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
+        ]
+        _ = params.withUnsafeMutableBufferPointer { buf in
+            mpv_render_context_render(renderCtx, buf.baseAddress)
+        }
+        glContext.flushBuffer()
+    }
+
+    /// Update-callback entry point (already on the main queue).
+    fileprivate func requestRender() {
+        renderFrame()
     }
 
     // MARK: - Playback
@@ -336,24 +467,6 @@ final class MPVPlayer {
     }
 
     // MARK: - libmpv helpers
-
-    // Point the Vulkan loader at the MoltenVK driver bundled in
-    // Contents/Frameworks. Must run before mpv_create: the loader reads
-    // VK_ICD_FILENAMES when the first Vulkan instance is created (at
-    // video-output init), and a clean Mac has no Vulkan ICD at all.
-    // The manifest itself lives in Contents/Resources (a loose .json in
-    // Frameworks breaks `codesign --verify --deep`); its library_path
-    // is "../Frameworks/libMoltenVK.dylib", relative to the manifest.
-    private func pointVulkanAtBundledMoltenVK() {
-        guard let resources = Bundle.main.resourceURL else { return }
-        let icd = resources.appendingPathComponent("MoltenVK_icd.json")
-        if FileManager.default.fileExists(atPath: icd.path) {
-            setenv("VK_ICD_FILENAMES", icd.path, 1)
-            NSLog("MacPlayer: using bundled MoltenVK ICD at \(icd.path)")
-        } else {
-            NSLog("MacPlayer: MoltenVK_icd.json not found in Resources; video output will fail on a clean Mac")
-        }
-    }
 
     private func setOption(_ name: String, _ value: String) {
         guard let handle else { return }

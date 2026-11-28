@@ -9,7 +9,7 @@ MacPlayer 是一个开源的 macOS 播放器：Apple Silicon arm64，macOS 13.0+
 ## 播放引擎：libmpv（LGPL）
 
 - 引擎是 **libmpv 的 LGPL 构建**：`meson -Dgpl=false`，FFmpeg 用 `--disable-gpl` 构建。
-- 渲染管线：`vo=gpu` + `gpu-api=auto` + `gpu-context=auto` + `hwdec=videotoolbox,videotoolbox-copy`，走 `macvk`（MoltenVK 驱动随应用一起打包在 `Contents/Frameworks/` 里，程序启动时用 `VK_ICD_FILENAMES` 指向它——mpv 0.42 已删掉 Cocoa OpenGL 上下文，纯净 macOS 上没有 MoltenVK 就没有视频输出，只能放音频），libass 渲染 ASS 字幕。
+- 渲染管线：`vo=libmpv` + libmpv Render API（OpenGL 后端）+ `hwdec=videotoolbox,videotoolbox-copy`，视频直接画进主窗口自己的 NSOpenGLView 里。`wid` 嵌入在 mpv 0.42 的 macOS 上根本不生效（没有任何 macOS 视频代码读 WinID，`vo=gpu` 一定自己另开一个窗口），所以不要用 `wid`/`vo=gpu`；MoltenVK 也不再打包（渲染不走 Vulkan），libass 渲染 ASS 字幕。
 - 硬解状态以 libmpv 报告的 `hwdec-current` 为准，`videotoolbox` 失败时自动切到 `videotoolbox-copy`。
 - 许可证合规：引擎以独立的动态库形式放在 `MacPlayer.app/Contents/Frameworks/`，install name 为 `@rpath`，用户可以替换兼容的库；构建脚本在 `scripts/build-deps.sh` 里，许可证文本在发布包的 `Contents/Resources/LICENSES/` 里。MacPlayer 自身的代码是 MIT（见 `LICENSE`）。
 - 不要抄 IINA 的代码：IINA 是 GPL-3.0，MacPlayer 只参考了它的架构思路（Swift 界面 + libmpv），代码全部自己写。
@@ -66,7 +66,7 @@ Sources/CMPV/            libmpv C 头封装（module.modulemap + shim.h）
 Sources/MacPlayer/
   main.swift             入口
   AppDelegate.swift      菜单、打开文件
-  MPVPlayer.swift        libmpv 封装（wid 渲染，见文件头注释）
+  MPVPlayer.swift        libmpv 封装（Render API 渲染，见文件头注释）
   PlayerWindowController.swift   主窗口、播放列表、控制条
   SettingsWindowController.swift 设置、在线字幕搜索窗口
   PlaylistStore.swift    播放列表持久化

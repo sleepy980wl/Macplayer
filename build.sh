@@ -45,6 +45,7 @@ swiftc -O -whole-module-optimization \
     -L deps/lib -lmpv \
     -framework AppKit -framework AVFoundation -framework Metal \
     -framework QuartzCore -framework Security -framework CoreMedia \
+    -framework OpenGL \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     Sources/MacPlayer/*.swift \
     -o "$APP/Contents/MacOS/MacPlayer"
@@ -85,28 +86,9 @@ while :; do
     [ "$after" = "$before" ] && break
 done
 
-# MoltenVK ICD manifest: the Vulkan loader only finds the bundled
-# MoltenVK driver if VK_ICD_FILENAMES points at this file (see
-# MPVPlayer.pointVulkanAtBundledMoltenVK). It lives in Resources, NOT
-# in Frameworks: Contents/Frameworks is a code location, and a loose
-# .json there makes `codesign --verify --deep` fail ("code object is
-# not signed at all"), which killed the 1.0.17 build at Guard 2.
-# Resources files are sealed by the top-level bundle signature.
-# The manifest's library_path is rewritten to point back at the
-# dylib: "../Frameworks/libMoltenVK.dylib" (relative to this file —
-# the loader resolves relative paths against the manifest's own
-# directory). Without it, vo=gpu fails with
-# VK_ERROR_INCOMPATIBLE_DRIVER on a clean Mac (the 1.0.13–1.0.16
-# black screen).
-test -f "$APP/Contents/Frameworks/libMoltenVK.dylib" \
-    || { echo "error: libMoltenVK.dylib missing from Contents/Frameworks/ — run ./scripts/build-deps.sh first" >&2; exit 1; }
-if [ -f deps/share/vulkan/icd.d/MoltenVK_icd.json ]; then
-    sed 's#"library_path": "./libMoltenVK.dylib"#"library_path": "../Frameworks/libMoltenVK.dylib"#' \
-        deps/share/vulkan/icd.d/MoltenVK_icd.json > "$APP/Contents/Resources/MoltenVK_icd.json"
-else
-    echo "error: MoltenVK_icd.json missing from deps — run ./scripts/build-deps.sh first" >&2
-    exit 1
-fi
+# (No MoltenVK: the Render API uses OpenGL, not Vulkan, so the
+# Vulkan driver is not bundled anymore. Do not add it back — see
+# MPVPlayer.swift's header comment.)
 
 # Rewrite non-system references inside bundled dylibs to @rpath/<basename>.
 for bundled in "$APP"/Contents/Frameworks/*.dylib; do

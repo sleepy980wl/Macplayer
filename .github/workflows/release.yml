@@ -94,14 +94,6 @@ jobs:
             exit 1
           fi
 
-      - name: Verify MoltenVK bundled
-        run: |
-          test -f MacPlayer.app/Contents/Frameworks/libMoltenVK.dylib
-          test -f MacPlayer.app/Contents/Resources/MoltenVK_icd.json
-          lipo -info MacPlayer.app/Contents/Frameworks/libMoltenVK.dylib | grep -q arm64
-          grep -q '../Frameworks/libMoltenVK.dylib' MacPlayer.app/Contents/Resources/MoltenVK_icd.json
-          ls -R MacPlayer.app/Contents/Resources/LICENSES
-
       - name: Make DMG
         run: |
           TAG="v${{ needs.version.outputs.version }}"
