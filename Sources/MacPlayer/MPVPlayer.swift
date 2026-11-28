@@ -19,7 +19,7 @@ import Foundation
 // issues"), and it is also what IINA uses.
 //
 // So: `vo=libmpv`, and after mpv_initialize we create a render
-// context (API_TYPE "opengl", OPENGL_INIT_PARAMS with CGLGetProcAddress
+// context (API_TYPE "opengl", OPENGL_INIT_PARAMS with dlsym-based
 // as get_proc_address) and render each new frame into our own
 // NSOpenGLView's default framebuffer (FBO 0, FLIP_Y=1). mpv needs a
 // CGL context current on the calling thread for every mpv_render_*
@@ -46,7 +46,7 @@ private func mpvRenderUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
 }
 
 /// mpv_opengl_init_params.get_proc_address: hand mpv the OpenGL entry
-/// points it needs (CGL is the macOS loader for this; see shim.h).
+/// points it needs (dlsym over the linked OpenGL framework; see shim.h).
 private func mpvGLGetProcAddress(_ ctx: UnsafeMutableRawPointer?, _ name: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? {
     guard let name else { return nil }
     return macplayer_gl_get_proc_address(name)
