@@ -37,12 +37,19 @@ final class VideoView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
+        // Do NOT set wantsLayer = true here: libmpv's Cocoa video output
+        // renders into an NSOpenGLView subview, and an OpenGL view inside
+        // a layer-backed hierarchy renders black (audio keeps playing).
+        // The black background is painted in draw(_:) instead.
         registerForDraggedTypes([.fileURL])
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.setFill()
+        dirtyRect.fill()
+    }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: nil) ? .copy : []
@@ -57,18 +64,26 @@ final class VideoView: NSView {
 
 // MARK: - Main window
 
-final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPlayerDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPlayerDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate {
     private static let playlistCellID = NSUserInterfaceItemIdentifier("PlaylistCell")
     private static let speedValues: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     private let videoView = VideoView(frame: .zero)
     private let playlistTable = NSTableView()
+    private let playlistScrollView = NSScrollView()
+    private var splitView: NSSplitView?
+    private var playlistVisible = true
+    private var playlistWidth: CGFloat = 220
+    private let playlistButton = NSButton(title: "隐藏列表", target: nil, action: nil)
     private let playPauseButton = NSButton(title: "▶", target: nil, action: nil)
     private let prevButton = NSButton(title: "⏮", target: nil, action: nil)
     private let nextButton = NSButton(title: "⏭", target: nil, action: nil)
     private let seekSlider = NSSlider(value: 0, minValue: 0, maxValue: 1000, target: nil, action: nil)
     private let timeLabel = NSTextField(labelWithString: "00:00 / 00:00")
+    private let volumeButton = NSButton(title: "🔊", target: nil, action: nil)
     private let volumeSlider = NSSlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private let volumePercentLabel = NSTextField(labelWithString: "100%")
+    private var volumePopover: NSPopover?
     private let speedPopup = NSPopUpButton()
     private let subtitleButton = NSButton(title: "字幕", target: nil, action: nil)
     private let screenshotButton = NSButton(title: "截图", target: nil, action: nil)
@@ -143,10 +158,12 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
 
     private func buildUI() {
         guard let window, let content = window.contentView else { return }
-        content.wantsLayer = true
+        // Do NOT set wantsLayer on the content view: it would make the
+        // video view's libmpv NSOpenGLView subview render black (see
+        // VideoView above).
 
         // Playlist sidebar (left).
-        let scroll = NSScrollView()
+        let scroll = playlistScrollView
         scroll.hasVerticalScroller = true
         scroll.documentView = playlistTable
         playlistTable.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("title")))
@@ -161,13 +178,21 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         videoView.onDropURLs = { [weak self] urls in self?.open(urls: urls) }
 
         // Controls.
+        playlistButton.target = self; playlistButton.action = #selector(togglePlaylist(_:))
         playPauseButton.target = self; playPauseButton.action = #selector(togglePlayPause(_:))
         prevButton.target = self; prevButton.action = #selector(playPrevious(_:))
         nextButton.target = self; nextButton.action = #selector(playNext(_:))
         seekSlider.isContinuous = true
         seekSlider.target = self; seekSlider.action = #selector(seekSliderChanged(_:))
+        volumeButton.target = self; volumeButton.action = #selector(toggleVolumePopover(_:))
+        volumeSlider.isVertical = true
+        volumeSlider.isContinuous = true
         volumeSlider.doubleValue = PlaybackPreferences.volume
         volumeSlider.target = self; volumeSlider.action = #selector(volumeChanged(_:))
+        volumePercentLabel.alignment = .center
+        volumePercentLabel.font = .systemFont(ofSize: 11)
+        volumePercentLabel.textColor = .lightGray
+        updateVolumeButton()
         speedPopup.addItems(withTitles: ["0.25x", "0.5x", "0.75x", "1x", "1.25x", "1.5x", "1.75x", "2x"])
         let savedSpeed = PlaybackPreferences.speed
         let speedIndex = Self.speedValues.firstIndex(where: { abs($0 - savedSpeed) < 0.01 }) ?? 3
@@ -191,11 +216,17 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let controls = NSStackView(views: [playPauseButton, prevButton, nextButton, seekSlider, timeLabel, volumeSlider, speedPopup, subtitleButton, screenshotButton, fullscreenButton, openButton])
+        // Full-width progress bar on its own row, so it is always visible
+        // and easy to drag (it used to share the crowded controls row).
+        let seekRow = NSStackView(views: [seekSlider, timeLabel])
+        seekRow.orientation = .horizontal
+        seekRow.spacing = 8
+        seekSlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let controls = NSStackView(views: [playlistButton, playPauseButton, prevButton, nextButton, volumeButton, speedPopup, subtitleButton, screenshotButton, fullscreenButton, openButton])
         controls.orientation = .horizontal
         controls.spacing = 8
         controls.alignment = .centerY
-        seekSlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -203,13 +234,15 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         statusRow.orientation = .horizontal
         statusRow.spacing = 16
 
-        let rightColumn = NSStackView(views: [videoView, controls, statusRow])
+        let rightColumn = NSStackView(views: [videoView, seekRow, controls, statusRow])
         rightColumn.orientation = .vertical
         rightColumn.spacing = 8
         rightColumn.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
 
         let split = NSSplitView()
         split.isVertical = true
+        split.delegate = self
+        splitView = split
         split.addArrangedSubview(scroll)
         split.addArrangedSubview(rightColumn)
         split.setPosition(220, ofDividerAt: 0)
@@ -248,12 +281,14 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
                 self.player?.setVolume(nextVol)
                 PlaybackPreferences.volume = nextVol
                 self.volumeSlider.doubleValue = nextVol
+                self.updateVolumeButton()
                 return nil
             case 125: // Down arrow
                 let nextVol = max(0, (self.player?.volume ?? PlaybackPreferences.volume) - 5)
                 self.player?.setVolume(nextVol)
                 PlaybackPreferences.volume = nextVol
                 self.volumeSlider.doubleValue = nextVol
+                self.updateVolumeButton()
                 return nil
             default:
                 break
@@ -474,6 +509,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         let vol = volumeSlider.doubleValue
         PlaybackPreferences.volume = vol
         player?.setVolume(vol)
+        updateVolumeButton()
     }
 
     @objc func speedChanged(_ sender: Any?) {
@@ -486,6 +522,59 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
 
     @objc func toggleFullscreen(_ sender: Any?) {
         window?.toggleFullScreen(sender)
+    }
+
+    @objc func togglePlaylist(_ sender: Any?) {
+        guard let split = splitView else { return }
+        playlistVisible.toggle()
+        if playlistVisible {
+            split.setPosition(playlistWidth, ofDividerAt: 0)
+            playlistButton.title = "隐藏列表"
+        } else {
+            let current = playlistScrollView.frame.width
+            if current > 0 { playlistWidth = current }
+            split.setPosition(0, ofDividerAt: 0)
+            playlistButton.title = "显示列表"
+        }
+    }
+
+    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
+        subview === playlistScrollView
+    }
+
+    @objc func toggleVolumePopover(_ sender: Any?) {
+        if let popover = volumePopover, popover.isShown {
+            popover.close()
+            return
+        }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        let controller = NSViewController()
+        controller.preferredContentSize = NSSize(width: 56, height: 180)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 56, height: 180))
+        volumeSlider.translatesAutoresizingMaskIntoConstraints = false
+        volumePercentLabel.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(volumeSlider)
+        container.addSubview(volumePercentLabel)
+        NSLayoutConstraint.activate([
+            volumeSlider.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            volumeSlider.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            volumeSlider.widthAnchor.constraint(equalToConstant: 20),
+            volumeSlider.heightAnchor.constraint(equalToConstant: 130),
+            volumePercentLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            volumePercentLabel.topAnchor.constraint(equalTo: volumeSlider.bottomAnchor, constant: 8),
+        ])
+        controller.view = container
+        popover.contentViewController = controller
+        volumePopover = popover
+        updateVolumeButton()
+        popover.show(relativeTo: volumeButton.bounds, of: volumeButton, preferredEdge: .maxY)
+    }
+
+    private func updateVolumeButton() {
+        let vol = volumeSlider.doubleValue
+        volumeButton.title = vol <= 0 ? "🔇" : "🔊"
+        volumePercentLabel.stringValue = "\(Int(vol))%"
     }
 
     @objc func takeScreenshot(_ sender: Any?) {

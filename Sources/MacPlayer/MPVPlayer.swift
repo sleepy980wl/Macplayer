@@ -7,11 +7,15 @@ import Foundation
 // MacPlayer renders with the `wid` path, NOT with the libmpv Render API
 // (`mpv_render_context_create`).
 //
-// `vo=gpu-next,gpu` with `gpu-api=auto` and `gpu-context=auto` lets
-// libmpv use `gpu-next` + `macvk` (MoltenVK) whenever a Vulkan/MoltenVK
-// ICD is present, and seamlessly fall back to `vo=gpu` + `mac` (native
-// Cocoa OpenGL + VideoToolbox zero-copy) on clean macOS 13.7.8 systems
-// without MoltenVK installed.
+// `vo=gpu` (native Cocoa OpenGL) is the only video output used here, on
+// purpose: `vo=gpu-next` does not reliably render into an embedded `wid`
+// view on macOS, and on machines without MoltenVK it fell back to `gpu`
+// anyway. With `wid` + `vo=gpu`, libmpv creates an NSOpenGLView subview
+// of the given NSView — and an NSOpenGLView renders black when any of its
+// ancestors is layer-backed, so neither the video view nor the window's
+// content view may set `wantsLayer = true` (see VideoView below).
+// VideoToolbox zero-copy (`hwdec=videotoolbox`) works natively with this
+// path.
 
 /// Events the UI needs from the engine. All callbacks arrive on the main queue.
 protocol MPVPlayerDelegate: AnyObject {
@@ -155,11 +159,13 @@ final class MPVPlayer {
         }
         self.handle = handle
 
-        // Video output / rendering: prefer gpu-next, automatically fall back
-        // to gpu (native macOS Cocoa OpenGL) when MoltenVK ICD is absent.
-        // hwdec=videotoolbox,videotoolbox-copy lets mpv fall back during
-        // decoder creation for the current file instead of waiting for the next.
-        setOption("vo", "gpu-next,gpu")
+        // Video output / rendering: vo=gpu only. gpu-next does not
+        // reliably render into an embedded wid view (black screen with
+        // audio still playing), and without MoltenVK it fell back to gpu
+        // anyway. hwdec=videotoolbox,videotoolbox-copy lets mpv fall back
+        // during decoder creation for the current file instead of waiting
+        // for the next.
+        setOption("vo", "gpu")
         setOption("gpu-api", "auto")
         setOption("gpu-context", "auto")
         setOption("hwdec", "videotoolbox,videotoolbox-copy")
@@ -288,8 +294,11 @@ final class MPVPlayer {
     /// Read the active hardware decoder reported by libmpv (`hwdec-current`).
     /// Fallback from `videotoolbox` to `videotoolbox-copy` is handled natively
     /// by libmpv via `hwdec=videotoolbox,videotoolbox-copy` during decoder init.
+    /// The property is unavailable (nil/empty) when no video decoder is
+    /// active, e.g. video output failed: report "no" (software) instead of
+    /// silently returning, so the UI never stays stuck on "待检测".
     func checkHardwareDecode() {
-        guard let current = getStringProperty("hwdec-current") else { return }
+        let current = getStringProperty("hwdec-current") ?? ""
         let normalized = current.isEmpty ? "no" : current
         stateLock.lock()
         _hwdecCurrent = normalized
@@ -507,12 +516,13 @@ final class MPVPlayer {
             if property.format == MPV_FORMAT_STRING {
                 if let cString = propData.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
                     let current = String(cString: cString)
+                    let normalized = current.isEmpty ? "no" : current
                     stateLock.lock()
-                    _hwdecCurrent = current
+                    _hwdecCurrent = normalized
                     stateLock.unlock()
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
-                        self.delegate?.player(self, didUpdateHardwareDecode: current)
+                        self.delegate?.player(self, didUpdateHardwareDecode: normalized)
                     }
                 }
             }
