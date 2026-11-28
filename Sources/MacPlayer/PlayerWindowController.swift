@@ -104,6 +104,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
     private var openGeneration: UInt64 = 0
     private var isClosed = false
     private var keyMonitor: Any?
+    private var mouseMonitor: Any?
+    private var pendingSingleClick: DispatchWorkItem?
 
     init() {
         let window = NSWindow(
@@ -131,9 +133,15 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         openGeneration &+= 1
         autoSubtitleTask?.cancel()
         autoSubtitleTask = nil
+        pendingSingleClick?.cancel()
+        pendingSingleClick = nil
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
+        }
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
         }
         player?.shutdown()
         player = nil
@@ -152,6 +160,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         NSLog("MacPlayer: window ordered front")
         ensurePlayer()
         installKeyMonitor()
+        installMouseMonitor()
     }
 
     // MARK: - UI
@@ -304,6 +313,37 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
                 case "x", "X": self.increaseSubtitleDelay(nil); return nil
                 default: break
                 }
+            }
+            return event
+        }
+    }
+
+    // Clicks on the picture: single click toggles play/pause, double click
+    // toggles fullscreen. A local event monitor is used instead of
+    // overriding mouseDown in VideoView, because libmpv's own rendering
+    // subview sits on top of VideoView and would swallow the clicks.
+    // Only clicks landing inside the video area are handled; clicks on
+    // buttons, sliders or the playlist pass through untouched.
+    private func installMouseMonitor() {
+        guard mouseMonitor == nil else { return }
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, let window = self.window, window.isKeyWindow else { return event }
+            guard event.clickCount == 1 || event.clickCount == 2 else { return event }
+            let videoRect = self.videoView.convert(self.videoView.bounds, to: nil)
+            guard videoRect.contains(event.locationInWindow) else { return event }
+            if event.clickCount == 2 {
+                self.pendingSingleClick?.cancel()
+                self.pendingSingleClick = nil
+                self.toggleFullscreen(nil)
+            } else {
+                // Wait one double-click interval: if a second click arrives
+                // it cancels this and becomes a fullscreen toggle instead.
+                let work = DispatchWorkItem { [weak self] in
+                    self?.togglePlayPause(nil)
+                    self?.pendingSingleClick = nil
+                }
+                self.pendingSingleClick = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: work)
             }
             return event
         }
