@@ -1,0 +1,131 @@
+name: Release macOS arm64
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+      should_release: ${{ steps.detect.outputs.should_release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Detect version
+        id: detect
+        run: |
+          VERSION=$(python3 -c "import plistlib; print(plistlib.load(open('Info.plist','rb'))['CFBundleShortVersionString'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if git ls-remote --tags origin "refs/tags/v${VERSION}" | grep -q .; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "v${VERSION} already released, skipping"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "v${VERSION} is new, will release"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    # Pin to macos-15 (Apple Silicon) with Xcode 16.x so both libmpv's
+    # Swift files and MacPlayer compile directly against macOS 13.0's
+    # ABI-stable system Swift runtime (/usr/lib/swift/).
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16 toolchain
+        run: |
+          XCODE_16=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_16" ]; then
+            echo "Selecting $XCODE_16"
+            sudo xcode-select --switch "$XCODE_16"
+          fi
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          swiftc --version
+
+      - name: Cache built LGPL deps
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: macplayer-deps-macos15-arm64-${{ hashFiles('scripts/build-deps.sh') }}
+
+      - name: Build LGPL deps (FFmpeg + libmpv)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-deps.sh build.sh
+          ./scripts/build-deps.sh
+
+      - name: Build MacPlayer.app
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Verify arm64 app
+        run: |
+          test -d MacPlayer.app
+          file MacPlayer.app/Contents/MacOS/MacPlayer
+          lipo -info MacPlayer.app/Contents/MacOS/MacPlayer | grep -q arm64
+
+      - name: Verify bundled licences
+        run: |
+          test -f MacPlayer.app/Contents/Resources/LICENSES/README.txt
+          # At least one third-party licence file must be present, besides
+          # README.txt and the app's own MIT licence.
+          if ! ls MacPlayer.app/Contents/Resources/LICENSES | grep -v -E '^(README.txt|MacPlayer-MIT-LICENSE.txt)$' | grep -q .; then
+            echo "error: no third-party licence files in Contents/Resources/LICENSES/" >&2
+            ls -R MacPlayer.app/Contents/Resources/LICENSES >&2
+            exit 1
+          fi
+          ls -R MacPlayer.app/Contents/Resources/LICENSES
+
+      - name: Make DMG
+        run: |
+          TAG="v${{ needs.version.outputs.version }}"
+          rm -rf dmg-staging && mkdir dmg-staging
+          cp -R MacPlayer.app dmg-staging/
+          ln -s /Applications dmg-staging/Applications
+          hdiutil create -volname MacPlayer -srcfolder dmg-staging \
+            -ov -format UDZO "MacPlayer-${TAG}-macos-arm64.dmg"
+          ls -lh *.dmg
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: MacPlayer-*-macos-arm64.dmg
+          generate_release_notes: true
+          body: |
+            MacPlayer — Apple Silicon arm64 only, unsigned (macOS 13.0+).
+            First open: right-click the app and choose Open, or
+            System Settings → Privacy & Security → Open Anyway.
+            See README.md for the unsigned-app workaround.
+
+      - name: Delete older releases (keep only latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_TAG: v${{ needs.version.outputs.version }}
+        run: |
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | while read -r tag; do
+            if [ "$tag" != "$NEW_TAG" ]; then
+              echo "Deleting old release $tag"
+              gh release delete "$tag" --yes --cleanup-tag
+            fi
+          done
