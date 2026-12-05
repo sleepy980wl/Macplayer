@@ -45,7 +45,7 @@ swiftc -O -whole-module-optimization \
     -L deps/lib -lmpv \
     -framework AppKit -framework AVFoundation -framework Metal \
     -framework QuartzCore -framework Security -framework CoreMedia \
-    -framework OpenGL \
+    -framework OpenGL -framework CoreServices \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     Sources/MacPlayer/*.swift \
     -o "$APP/Contents/MacOS/MacPlayer"

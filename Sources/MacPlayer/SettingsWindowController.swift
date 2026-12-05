@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
 
-/// Settings window: subtitle API keys (Keychain), preferred languages,
-/// and subtitle behaviour.
+/// Settings window: default player (one-click), subtitle API keys
+/// (Keychain), preferred languages, and subtitle behaviour.
 final class SettingsWindowController: NSWindowController {
     private let openSubtitlesField = NSSecureTextField()
     private let assrtField = NSSecureTextField()
@@ -10,10 +10,11 @@ final class SettingsWindowController: NSWindowController {
     private let languagesField = NSTextField()
     private let autoSearchCheckbox = NSButton(checkboxWithTitle: "打开视频时自动在线搜索字幕（无本地字幕时）", target: nil, action: nil)
     private let loadFirstCheckbox = NSButton(checkboxWithTitle: "找到唯一精确匹配（hash）时自动加载", target: nil, action: nil)
+    private let defaultPlayerStatusLabel = NSTextField(labelWithString: "")
 
     init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 200, y: 200, width: 560, height: 420),
+            contentRect: NSRect(x: 200, y: 200, width: 560, height: 540),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "MacPlayer 设置"
         window.center()
@@ -50,7 +51,27 @@ final class SettingsWindowController: NSWindowController {
         note.textColor = .secondaryLabelColor
         note.font = .systemFont(ofSize: 11)
 
+        // Default player (v1.1.4): one click sets MacPlayer as the
+        // default handler for every supported video/audio format, so
+        // double-clicking a file in Finder opens it here and Finder
+        // shows the MacPlayer icon on those files.
+        let defaultTitle = NSTextField(labelWithString: "默认播放器")
+        defaultTitle.font = .boldSystemFont(ofSize: 12)
+        defaultPlayerStatusLabel.stringValue = DefaultPlayer.statusText()
+        defaultPlayerStatusLabel.textColor = .secondaryLabelColor
+        defaultPlayerStatusLabel.font = .systemFont(ofSize: 11)
+        let setDefaultButton = NSButton(title: "设为默认播放器", target: self, action: #selector(setAsDefaultPlayer(_:)))
+        setDefaultButton.bezelStyle = .rounded
+        let defaultHint = NSTextField(labelWithString: "一键把 mp4、mov、mkv 等格式的默认打开方式设为 MacPlayer；\n设置后访达里这些文件会显示 MacPlayer 图标。图标刷新可能需要几秒，必要时重新打开访达窗口。")
+        defaultHint.textColor = .secondaryLabelColor
+        defaultHint.font = .systemFont(ofSize: 11)
+        let defaultSection = NSStackView(views: [defaultTitle, defaultPlayerStatusLabel, setDefaultButton, defaultHint])
+        defaultSection.orientation = .vertical
+        defaultSection.spacing = 4
+        defaultSection.alignment = .leading
+
         let stack = NSStackView(views: [
+            defaultSection,
             labeledRow(label: "OpenSubtitles.com API Key", field: openSubtitlesField, hint: "在 opensubtitles.com 注册为 API 消费者后获取"),
             labeledRow(label: "Assrt（伪射手网）Token", field: assrtField, hint: "在 assrt.net 注册后，在用户中心获取 32 位 token"),
             labeledRow(label: "SubDL API Key", field: subdlField, hint: "在 subdl.com 账号面板获取免费 key"),
@@ -68,6 +89,17 @@ final class SettingsWindowController: NSWindowController {
             stack.topAnchor.constraint(equalTo: content.topAnchor),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
+    }
+
+    @objc private func setAsDefaultPlayer(_ sender: Any?) {
+        let failed = DefaultPlayer.setAsDefault()
+        defaultPlayerStatusLabel.stringValue = DefaultPlayer.statusText()
+        guard !failed.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "部分格式设置失败"
+        alert.informativeText = "以下格式未能设为默认：\(failed.joined(separator: "、"))。\n也可以在访达里右键一个该格式的文件 → 显示简介 → 打开方式 → 选择 MacPlayer → 全部更改。"
+        alert.runModal()
     }
 
     @objc private func save(_ sender: Any?) {

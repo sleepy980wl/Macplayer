@@ -9,9 +9,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.macplayer.app</string>
 	<key>CFBundleVersion</key>
-	<string>1.1.3</string>
+	<string>1.1.4</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.3</string>
+	<string>1.1.4</string>
 	<key>CFBundleIconFile</key>
 	<string>MacPlayer</string>
 	<key>CFBundleIconName</key>
@@ -63,11 +63,33 @@
 			<string>Video</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
+			<!-- CFBundleTypeIconFile (v1.1.4): Finder shows the app icon
+			     on files of these types once MacPlayer is their default
+			     handler (set from Settings → 设为默认播放器). The name
+			     is the .icns basename, without extension. -->
+			<key>CFBundleTypeIconFile</key>
+			<string>MacPlayer</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.movie</string>
 				<string>public.video</string>
 				<string>public.audio</string>
+				<string>public.mpeg-4</string>
+				<string>com.apple.quicktime-movie</string>
+				<string>com.apple.mpeg-4-video</string>
+				<string>org.matroska.mkv</string>
+				<string>public.avi</string>
+				<string>com.adobe.flash-video</string>
+				<string>com.microsoft.windows-media-wmv</string>
+				<string>org.webmproject.webm</string>
+				<string>public.mpeg</string>
+				<string>public.mp3</string>
+				<string>public.mpeg-4-audio</string>
+				<string>com.microsoft.waveform-audio</string>
+				<string>public.aac-audio</string>
+				<string>org.xiph.flac</string>
+				<string>org.xiph.ogg</string>
+				<string>public.aiff-audio</string>
 			</array>
 			<key>CFBundleTypeExtensions</key>
 			<array>
@@ -87,6 +109,8 @@
 				<string>wav</string>
 				<string>aac</string>
 				<string>ogg</string>
+				<string>aiff</string>
+				<string>aif</string>
 			</array>
 		</dict>
 	</array>

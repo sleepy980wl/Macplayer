@@ -237,6 +237,14 @@ final class MPVPlayer {
         // Audio, sync, lean cache, subtitles.
         setOption("ao", "coreaudio")
         setOption("audio-channels", "auto-safe")
+        // Explicit audio defaults (v1.1.4): MOV files were reported
+        // silent while other formats played sound. Nothing in the app
+        // sets mute or aid, but an explicit `mute=no` + `aid=auto`
+        // rules out a stale muted / track-less state, and the
+        // FILE_LOADED diagnostics below now log the audio side so a
+        // silent file can be diagnosed from one log line.
+        setOption("mute", "no")
+        setOption("aid", "auto")
         setOption("video-sync", "display-resample")
         setOption("cache", "yes")
         setOption("demuxer-max-bytes", "150MiB")
@@ -620,13 +628,27 @@ final class MPVPlayer {
     /// Log what mpv thinks about the loaded file: codec, size, whether
     /// video output is actually configured. This is the first thing to
     /// check when the picture stays black while audio plays.
+    /// The audio line (v1.1.4) is the counterpart for silent files:
+    /// it shows whether mpv found an audio track at all (audio-codec),
+    /// its layout (channels/samplerate), whether an audio output
+    /// opened (ao-configured), which track is selected (aid), and the
+    /// volume/mute state — so a MOV with no sound can be told apart
+    /// from a muted player or a file with no audio track.
     private func logFileLoadedDiagnostics() {
         let codec = getStringProperty("video-codec") ?? "-"
         let width = getStringProperty("width") ?? "-"
         let height = getStringProperty("height") ?? "-"
         let voConfigured = getStringProperty("vo-configured") ?? "-"
         let hwdec = getStringProperty("hwdec-current") ?? ""
+        let audioCodec = getStringProperty("audio-codec") ?? "-"
+        let audioChannels = getStringProperty("audio-params/channel-count") ?? "-"
+        let audioRate = getStringProperty("audio-params/samplerate") ?? "-"
+        let aoConfigured = getStringProperty("ao-configured") ?? "-"
+        let aid = getStringProperty("aid") ?? "-"
+        let volume = getStringProperty("volume") ?? "-"
+        let mute = getStringProperty("mute") ?? "-"
         NSLog("MacPlayer: file loaded: video-codec=\(codec) size=\(width)x\(height) vo-configured=\(voConfigured) hwdec-current=\(hwdec.isEmpty ? "-" : hwdec)")
+        NSLog("MacPlayer: file loaded: audio-codec=\(audioCodec) channels=\(audioChannels) samplerate=\(audioRate) ao-configured=\(aoConfigured) aid=\(aid) volume=\(volume) mute=\(mute)")
     }
 
     private func handleLogMessage(_ event: UnsafeMutablePointer<mpv_event>) {
