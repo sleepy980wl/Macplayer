@@ -62,6 +62,29 @@ protocol MPVPlayerDelegate: AnyObject {
     func playerDidFinishFile(_ player: MPVPlayer)
     func player(_ player: MPVPlayer, didUpdateHardwareDecode hwdec: String)
     func player(_ player: MPVPlayer, didEncounterError message: String)
+    /// The auto-select heuristic switched to a louder audio track
+    /// (see selectBestAudioTrack), e.g. a screen recording whose
+    /// first track is near-silent.
+    func player(_ player: MPVPlayer, didSwitchAudioTrackTo trackID: Int, bitrateKbps: Int)
+}
+
+/// One audio track of the loaded file, for the Audio menu and the
+/// auto-select heuristic.
+struct AudioTrackInfo {
+    let id: Int
+    let codec: String
+    /// Demuxer bitrate in kbps, nil when the demuxer reports none.
+    let bitrateKbps: Int?
+    let lang: String
+    let isSelected: Bool
+
+    var label: String {
+        var parts = ["音轨 \(id)"]
+        if !codec.isEmpty { parts.append(codec) }
+        if let kbps = bitrateKbps { parts.append("\(kbps) kbps") }
+        if !lang.isEmpty { parts.append(lang) }
+        return parts.joined(separator: " · ")
+    }
 }
 
 /// Clean-room libmpv wrapper. No IINA code is used; only the public
@@ -455,6 +478,69 @@ final class MPVPlayer {
         commandAsync(["sub-add", url.path, "select"])
     }
 
+    /// Audio tracks of the loaded file (for the Audio menu).
+    func audioTracks() -> [AudioTrackInfo] {
+        guard let countStr = getStringProperty("track-list/count"),
+              let count = Int(countStr), count > 0 else { return [] }
+        var tracks: [AudioTrackInfo] = []
+        for i in 0..<count {
+            guard getStringProperty("track-list/\(i)/type") == "audio" else { continue }
+            guard let idStr = getStringProperty("track-list/\(i)/id"),
+                  let id = Int(idStr) else { continue }
+            let codec = getStringProperty("track-list/\(i)/codec") ?? ""
+            // demux-bitrate is bits per second (mpv 0.42
+            // player/command.c); it is unavailable when <= 0.
+            let bitrate = Int(getStringProperty("track-list/\(i)/demux-bitrate") ?? "")
+            let lang = getStringProperty("track-list/\(i)/lang") ?? ""
+            let selected = getStringProperty("track-list/\(i)/selected") == "yes"
+            tracks.append(AudioTrackInfo(
+                id: id, codec: codec,
+                bitrateKbps: bitrate.map { $0 / 1000 },
+                lang: lang, isSelected: selected))
+        }
+        return tracks
+    }
+
+    /// Switch to an audio track by id (mpv `aid`).
+    func setAudioTrack(id: Int) {
+        setPropertyAsync("aid", String(id))
+    }
+
+    /// Turn audio off (mpv `aid=no`).
+    func disableAudioTrack() {
+        setPropertyAsync("aid", "no")
+    }
+
+    /// Auto-select the audio track that actually carries sound.
+    ///
+    /// Root cause of the silent MOV reports (v1.1.4 log,
+    /// Maclip_2026-12-05_18-51-52_702.mov): a screen recording with
+    /// TWO audio tracks — aid=1 AAC 2 kbps (near-silent, probably an
+    /// empty mic track) and aid=2 AAC 107 kbps (the real audio).
+    /// mpv's `aid=auto` picks the first track when both are marked
+    /// default, so it played the silent one while the output, volume
+    /// and mute state were all fine. The fix: when the selected track
+    /// is near-silent (< 10 kbps) and another track clearly carries
+    /// the audio (>= 32 kbps and >= 5x the selected one), switch to
+    /// it. When both tracks are real (e.g. commentary vs main) the
+    /// bitrates are comparable and mpv's choice is left alone.
+    private func selectBestAudioTrack() {
+        let tracks = audioTracks()
+        guard tracks.count > 1 else { return }
+        guard let current = tracks.first(where: { $0.isSelected }),
+              let currentKbps = current.bitrateKbps, currentKbps > 0,
+              let best = tracks.max(by: { ($0.bitrateKbps ?? 0) < ($1.bitrateKbps ?? 0) }),
+              let bestKbps = best.bitrateKbps,
+              best.id != current.id,
+              currentKbps < 10, bestKbps >= 32, bestKbps >= currentKbps * 5 else { return }
+        NSLog("MacPlayer: audio track \(current.id) is near-silent (\(currentKbps) kbps); switching to track \(best.id) (\(bestKbps) kbps)")
+        setPropertyAsync("aid", String(best.id))
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.delegate?.player(self, didSwitchAudioTrackTo: best.id, bitrateKbps: bestKbps)
+        }
+    }
+
     func disableSubtitle() {
         setPropertyAsync("sid", "no")
     }
@@ -616,6 +702,7 @@ final class MPVPlayer {
                 } else if eventID == MPV_EVENT_FILE_LOADED {
                     self.checkHardwareDecode()
                     self.logFileLoadedDiagnostics()
+                    self.selectBestAudioTrack()
                 } else if eventID == MPV_EVENT_LOG_MESSAGE {
                     self.handleLogMessage(event)
                 } else if eventID == MPV_EVENT_END_FILE {

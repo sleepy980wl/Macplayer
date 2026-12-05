@@ -161,6 +161,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
     private let volumePercentLabel = NSTextField(labelWithString: "100%")
     private var volumePopover: NSPopover?
     private let speedPopup = NSPopUpButton()
+    private let audioButton = NSButton(title: "音频", target: nil, action: nil)
     private let subtitleButton = NSButton(title: "字幕", target: nil, action: nil)
     private let screenshotButton = NSButton(title: "截图", target: nil, action: nil)
     private let fullscreenButton = NSButton(title: "全屏", target: nil, action: nil)
@@ -284,6 +285,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         let speedIndex = Self.speedValues.firstIndex(where: { abs($0 - savedSpeed) < 0.01 }) ?? 3
         speedPopup.selectItem(at: speedIndex)
         speedPopup.target = self; speedPopup.action = #selector(speedChanged(_:))
+        audioButton.target = self; audioButton.action = #selector(showAudioMenu(_:))
         subtitleButton.target = self; subtitleButton.action = #selector(searchSubtitlesOnline(_:))
         screenshotButton.target = self; screenshotButton.action = #selector(takeScreenshot(_:))
         fullscreenButton.target = self; fullscreenButton.action = #selector(toggleFullscreen(_:))
@@ -309,7 +311,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         seekRow.spacing = 8
         seekSlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let controls = NSStackView(views: [playlistButton, playPauseButton, prevButton, nextButton, volumeButton, speedPopup, subtitleButton, screenshotButton, fullscreenButton, openButton])
+        let controls = NSStackView(views: [playlistButton, playPauseButton, prevButton, nextButton, volumeButton, speedPopup, audioButton, subtitleButton, screenshotButton, fullscreenButton, openButton])
         controls.orientation = .horizontal
         controls.spacing = 8
         controls.alignment = .centerY
@@ -569,6 +571,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         hwdecLabel.stringValue = hwdec == "no" ? "硬解：软解" : "硬解：\(hwdec)"
     }
 
+    func player(_ player: MPVPlayer, didSwitchAudioTrackTo trackID: Int, bitrateKbps: Int) {
+        statusLabel.stringValue = "主音轨无声，已自动切换到音轨 \(trackID)（\(bitrateKbps) kbps）"
+    }
+
     func player(_ player: MPVPlayer, didEncounterError message: String) {
         statusLabel.stringValue = message
     }
@@ -745,6 +751,50 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVPla
         let controller = SubtitleSearchController(videoURL: url, player: player)
         subtitleSearchController = controller
         controller.showWindow(nil)
+    }
+
+    /// Audio track menu (v1.1.5): a file can carry several audio
+    /// tracks (a Maclip recording has two — a near-silent mic track
+    /// and the real one), and mpv's auto-select picks the first. The
+    /// menu lists every track with codec/bitrate so the wrong pick
+    /// can be corrected by hand; the auto-select in MPVPlayer already
+    /// switches away from a near-silent track on load.
+    @objc func showAudioMenu(_ sender: Any?) {
+        guard let player else {
+            statusLabel.stringValue = "先打开一个视频再切换音轨"
+            return
+        }
+        let tracks = player.audioTracks()
+        let menu = NSMenu()
+        if tracks.isEmpty {
+            let item = NSMenuItem(title: "当前文件没有音轨", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else {
+            for track in tracks {
+                let item = NSMenuItem(title: track.label, action: #selector(selectAudioTrack(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = track.id as NSNumber
+                item.state = track.isSelected ? .on : .off
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            let off = NSMenuItem(title: "关闭音频", action: #selector(disableAudioTrack(_:)), keyEquivalent: "")
+            off.target = self
+            menu.addItem(off)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: audioButton.bounds.height), in: audioButton)
+    }
+
+    @objc func selectAudioTrack(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? NSNumber else { return }
+        player?.setAudioTrack(id: id.intValue)
+        statusLabel.stringValue = "已切换到音轨 \(id.intValue)"
+    }
+
+    @objc func disableAudioTrack(_ sender: Any?) {
+        player?.disableAudioTrack()
+        statusLabel.stringValue = "音频已关闭"
     }
 
     @objc func loadLocalSubtitle(_ sender: Any?) {
